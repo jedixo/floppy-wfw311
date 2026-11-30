@@ -1,0 +1,7 @@
+obj/
+*.obj
+*.lnk
+*.map
+*.res
+*.ico
+/FLOPPY.386
