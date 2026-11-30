@@ -31,6 +31,7 @@ extern void __cdecl vpicd_unmask(u32 h);
 extern u32 __cdecl bd_register(void *bdd);
 extern const char *__cdecl vmm_profile_string(const char *section, const char *key);
 extern void __cdecl dbg_out(int c);
+extern u32 __cdecl vmm_gvda(u32 nbytes, u32 flags);
 extern void __cdecl thk_irq(void);
 extern void __cdecl thk_bdcmd(void);
 extern void __cdecl thk_bdsync(void);
@@ -450,6 +451,24 @@ static u8 rw(int d, int op, int cyl, int head, int sec, int n, u8 *buf, int *don
     return s;
 }
 
+/* ---- diskette parameter tables (INT 13h 18h answers ES:DI), in global V86 memory ----
+   specify 1 and 2, motor off delay, sector size code, sectors per track, gap, data
+   length, format gap, fill byte, head settle ms, motor start (1/8 s) */
+static const u8 dpt[5][11] = {
+    { 0xDF, 0x02, 0x25, 2, 9, 0x2A, 0xFF, 0x50, 0xF6, 15, 8 },     /* 360K, 720K */
+    { 0xDF, 0x02, 0x25, 2, 15, 0x1B, 0xFF, 0x54, 0xF6, 15, 8 },    /* 1.2M */
+    { 0xDF, 0x02, 0x25, 2, 18, 0x1B, 0xFF, 0x6C, 0xF6, 15, 8 },    /* 1.44M */
+    { 0xDF, 0x02, 0x25, 2, 36, 0x1B, 0xFF, 0x53, 0xF6, 15, 8 },    /* 2.88M */
+    { 0xDF, 0x02, 0x25, 2, 21, 0x0C, 0xFF, 0x08, 0xF6, 15, 8 },    /* DMF (1.68M) */
+};
+static u32 dptlin;              /* linear address of the five tables (below 1 MB), 0 = none */
+
+void __cdecl fl_sys_crit_init(void)
+{
+    dptlin = vmm_gvda(sizeof dpt, 0);
+    if (dptlin) mcpy((void *)dptlin, dpt, sizeof dpt);
+}
+
 /* ---- V86 INT 13h / INT 40h ---- */
 #define C_EAX 7
 #define C_EBX 4
@@ -530,19 +549,41 @@ u32 __cdecl fl_int13(u32 intno, u32 vm, u32 *client)
         ret13(client, s, 0, 0);
         return 0;
     case 0x17:                  /* format type: 1 360K/360K, 2 360K/1.2M, 3 1.2M, 4 720K */
-        dv->fmtset = 1;
-        dv->fmtrate = al == 3 ? R500 : al == 2 ? R300 : R250;
-        dv->fmtdstep = (u8)(al == 2);
-        return 1;
+        if (al < 1 || al > 4 || (al == 1 && dv->type != 1) || ((al == 2 || al == 3) && dv->type != 2) ||
+            (al == 4 && dv->type < 3)) s = 0x0C;
+        else {
+            dv->fmtset = 1;
+            dv->fmtrate = al == 3 ? R500 : al == 2 ? R300 : R250;
+            dv->fmtdstep = (u8)(al == 2);
+        }
+        ret13(client, s, 0, 0);
+        return 0;
     case 0x18: {                /* format medium: CH/CL maximum cylinder, sectors per track */
         u32 spt = cl & 0x3F, cyls = (ch | (cl & 0xC0) << 2) + 1;
-        dv->fmtset = 1;
-        dv->fmtdstep = 0;
-        if (spt >= 36) dv->fmtrate = R1M;
-        else if (spt >= 15) dv->fmtrate = R500;
-        else if (dv->type == 2 && cyls <= 40) { dv->fmtrate = R300; dv->fmtdstep = 1; }
-        else dv->fmtrate = R250;
-        return 1;
+        int t = -1, ok = 0;
+        u8 rate = R250, ds = 0;
+        switch (spt) {
+        case 9:
+            if (dv->type == 1 && cyls <= 40) ok = 1;
+            else if (dv->type == 2 && cyls <= 40) { ok = 1; rate = R300; ds = 1; }
+            else if (dv->type >= 3 && cyls <= 80) ok = 1;
+            t = 0;
+            break;
+        case 15: ok = dv->type == 2 && cyls <= 80; rate = R500; t = 1; break;
+        case 18: ok = dv->type >= 4 && cyls <= 80; rate = R500; t = 2; break;
+        case 21: ok = dv->type >= 4 && cyls <= 82; rate = R500; t = 4; break;
+        case 36: ok = dv->type >= 5 && cyls <= 80; rate = R1M; t = 3; break;
+        }
+        if (!ok || !dptlin) s = 0x0C;
+        else {
+            dv->fmtset = 1;
+            dv->fmtrate = rate;
+            dv->fmtdstep = ds;
+            client[C_ES] = (client[C_ES] & 0xFFFF0000UL) | ((dptlin + t * 11) >> 4);
+            client[0] = (client[0] & 0xFFFF0000UL) | ((dptlin + t * 11) & 15);    /* DI */
+        }
+        ret13(client, s, 0, 0);
+        return 0;
     }
     }
     return 1;

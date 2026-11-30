@@ -18,9 +18,11 @@ What it does
   BIOS does; a seek then tells whether a disk is in at all.
 - Motors go off two seconds after the last operation (a VMM time-out).
 - V86 INT 13h and INT 40h for drives 00h/01h are served here: 00h reset, 01h status,
-  02h read, 03h write, 04h verify, 05h format track, 16h disk change. 08h, 15h, 17h
-  and 18h do not touch the controller and still reach the BIOS; 17h/18h are watched
-  for the medium type FORMAT asks for. A hard disk reset that reaches the floppy BIOS
+  02h read, 03h write, 04h verify, 05h format track, 16h disk change, 17h/18h medium
+  type for formatting (18h returns ES:DI = a diskette parameter table, kept in global
+  V86 memory from Sys_Critical_Init: 360K/720K, 1.2M, 1.44M, 2.88M, DMF). 08h and 15h
+  do not touch the controller and still reach the BIOS. (The BIOS's own 18h code can
+  wait for IRQ 6, which no longer reaches it: FORMAT said "Parameters not supported".) A hard disk reset that reaches the floppy BIOS
   through INT 40h resets the controller here. So MS-DOS, FORMAT, DISKCOPY and every
   program using INT 13h work with A: and B: while the driver owns the controller.
 - BlockDev: each drive is registered (writeable, removable, not an INT 13h "FastDisk"
@@ -52,7 +54,11 @@ Tested (QEMU 9, SeaBIOS, 1.44M drive, WfW 3.11 on MS-DOS 7.1, with FAT32.386):
 - Through FAT32.386 (32-bit file access on A:): the same copies, MD, a copy into the
   subdirectory, DEL, REN; FC identical; CHKDSK A: in MS-DOS afterwards: no errors.
   Disk swapped under Windows (QEMU change): the new disk's files at the next access;
-  after Windows' exit MS-DOS lists the new disk.
+  after Windows' exit MS-DOS lists the new disk. No disk: "Not ready reading drive A,
+  Abort, Retry, Fail?", Retry after inserting one lists it. Write-protected disk:
+  "Write protect error", the disk unchanged. FORMAT A: /F:720 /V:TEST720 on a blank
+  disk in an MS-DOS window: formatted, serial number and label set, a file copied to
+  it (2-sector clusters). Windows started twice in one MS-DOS session.
 
 Build: build.sh (Open Watcom v2 in WATCOM_DIR, default C:\WATCOM; NASM 2.16 in NASM_DIR or on PATH) -> FLOPPY.386;
 fixle.py marks the LE file for the Windows 3.1 VMM loader.

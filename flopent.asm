@@ -10,6 +10,7 @@
 segment _LTEXT public class=CODE use32 align=16
 segment _LDATA public class=CODE use32 align=16
 
+extern _fl_sys_crit_init
 extern _fl_device_init
 extern _fl_system_exit
 extern _fl_int13
@@ -37,10 +38,18 @@ FLOPPY_DDB:
 segment _LTEXT
 ; EAX = message, EBX = VM, EBP = client registers
 Control:
+        or eax, eax             ; Sys_Critical_Init
+        jz .crit
         cmp eax, 1              ; Device_Init
         je .init
         cmp eax, 5              ; System_Exit
         je .exit
+        clc
+        ret
+.crit:  pushad
+        cld
+        call _fl_sys_crit_init
+        popad
         clc
         ret
 .init:  pushad
@@ -250,6 +259,15 @@ _vmm_profile_string:
 .ok:    mov eax, edx
         pop edi
         pop esi
+        ret
+
+; u32 vmm_gvda(u32 nbytes, u32 flags): linear address of global V86 data (Sys_Critical_Init)
+global _vmm_gvda
+_vmm_gvda:
+        push dword [esp+8]
+        push dword [esp+8]
+        VxDCall 000100A8h       ; _Allocate_Global_V86_Data_Area
+        add esp, 8
         ret
 
 ; byte out to the debug port (QEMU -debugcon)
