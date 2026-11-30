@@ -13,7 +13,10 @@
    Transfers go through a 32 KB DMA buffer below 16 MB that does not cross 64 KB.
    The medium is found by its data rate (READ ID at each rate the drive type allows) and
    its geometry by the boot sector's BPB. The disk change line is read before each
-   operation; a change is counted (FAT32.386) and reported once to MS-DOS (status 06h). */
+   operation; a change is counted (FAT32.386) and reported once to MS-DOS (status 06h).
+   Waits (the motor, seeks, transfers) block the calling VM once Windows runs (its
+   interrupts are still serviced, other VMs run); a lock keeps one operation at a time.
+   Whole tracks are read into a small cache (see tc_read). */
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -32,6 +35,11 @@ extern u32 __cdecl bd_register(void *bdd);
 extern const char *__cdecl vmm_profile_string(const char *section, const char *key);
 extern void __cdecl dbg_out(int c);
 extern u32 __cdecl vmm_gvda(u32 nbytes, u32 flags);
+extern void __cdecl vmm_sched_event(void);
+extern u32 __cdecl vmm_timeout_wake(u32 ms);
+extern u32 __cdecl vmm_sem_create(u32 count);
+extern void __cdecl vmm_sem_wait(u32 h);
+extern void __cdecl vmm_sem_signal(u32 h);
 extern void __cdecl thk_irq(void);
 extern void __cdecl thk_bdcmd(void);
 extern void __cdecl thk_bdsync(void);
@@ -113,19 +121,47 @@ static u8 laststat;
 struct fstat {
     u16 ver, size;
     u8 ndrv, irqok, rsv[2];
-    u32 v86calls, bdcalls, sectors, errors, resets;
+    u32 v86calls, bdcalls, sectors, errors, resets, cachehits;
     struct { u8 type, rate, present, spt, heads, cyls, rsv[2]; u32 total, gen; } d[2];
 };
 static struct fstat st;
 
+/* ---- waiting: polled during Device_Init, then blocking ----
+   The IRQ and a time-out schedule a global event, the event signals wsem; the waiter
+   blocks on wsem until its condition holds or the time is up (extra signals only make
+   it look again). lsem: one operation at a time (VMs and the file system). */
+static int canblock;
+static u32 wsem, lsem;
+static volatile u32 wtmo;
+void __cdecl fl_event(void) { if (wsem) vmm_sem_signal(wsem); }
+void __cdecl fl_wake(void) { wtmo = 0; vmm_sched_event(); }
+
+static void wait_until(volatile u32 *flag, u32 ms)
+{
+    u32 t0 = vmm_ms(), f;
+    if (!canblock) {
+        sti();
+        while ((!flag || !*flag) && vmm_ms() - t0 < ms) ;
+        return;
+    }
+    f = cli_save();
+    wtmo = vmm_timeout_wake(ms + 1);
+    flags_restore(f);
+    while ((!flag || !*flag) && vmm_ms() - t0 < ms) vmm_sem_wait(wsem);
+    f = cli_save();
+    if (wtmo) { vmm_cancel_timeout(wtmo); wtmo = 0; }
+    flags_restore(f);
+}
+
 static int wait_irq(u32 ms)
 {
-    u32 t0 = vmm_ms();
-    sti();
-    while (!irqf) if (vmm_ms() - t0 > ms) return -1;
+    wait_until(&irqf, ms);
+    if (!irqf) return -1;
     irqf = 0;
     return 0;
 }
+
+static void sleep_ms(u32 ms) { wait_until(0, ms); }
 
 /* busy wait: port 61h bit 4 toggles every 15.085 us (refresh); Get_System_Time as a bound */
 static void udelay(u32 us)
@@ -210,7 +246,8 @@ static void motor_on(int d)
 
 static void spin(int d)
 {
-    while (vmm_ms() - motor_t[d] < spinup) sti();
+    u32 on = vmm_ms() - motor_t[d];
+    if (on < spinup) sleep_ms(spinup - on);
 }
 
 /* time-out: motors off two seconds after the last operation */
@@ -254,7 +291,7 @@ static int seek_phys(int d, int pc)
     if (wait_irq(3000)) { fdc_reset(); return -1; }
     if (sense_int() || (res[0] & 0xE0) != 0x20 || res[1] != pc) { drv[d].recal = 1; return -1; }
     drv[d].cyl = (u8)pc;
-    udelay(15000);              /* head settle */
+    if (canblock) sleep_ms(15); else udelay(15000);     /* head settle */
     return 0;
 }
 
@@ -393,19 +430,25 @@ static u8 sense(int d)
 static void check_change(int d)
 {
     struct drive *dv = &drv[d];
+    u8 was = dv->present, now = 0;
     motor_on(d);
     if (!(inb(DIR) & 0x80)) { dv->present = 1; return; }
-    dv->gen++;
-    dv->dosflag = 1;
-    dv->rate = UNKNOWN;
-    dv->spt = 0;
-    dv->present = 0;
-    if (!seek_phys(d, 1) && !recal(d) && !(inb(DIR) & 0x80)) dv->present = 1;
-    logf("floppy: drive %x: disk changed, %s\r\n", d, (u32)(dv->present ? "a disk is in" : "no disk"), 0);
+    /* the line stays set while the drive is empty: a seek resets it only with a disk in.
+       Only a disk taken out or put in is a change (not every look at an empty drive). */
+    if (!seek_phys(d, 1) && !recal(d) && !(inb(DIR) & 0x80)) now = 1;
+    if (was || now || dv->rate != UNKNOWN) {
+        dv->gen++;
+        dv->dosflag = 1;
+        dv->rate = UNKNOWN;
+        dv->spt = 0;
+        logf("floppy: drive %x: disk changed, %s\r\n", d, (u32)(now ? "a disk is in" : "no disk"), 0);
+    }
+    dv->present = now;
 }
 
 static void begin(int d)
 {
+    if (canblock) vmm_sem_wait(lsem);
     busy = 1;
     bios_check();
     check_change(d);
@@ -415,6 +458,62 @@ static void end(void)
 {
     motor_later();
     busy = 0;
+    if (canblock) vmm_sem_signal(lsem);
+}
+
+/* ---- track cache: whole tracks read once; reads of their sectors then come from memory.
+   An entry belongs to a disk generation (any change, format or MS-DOS write bumps it);
+   writes through here update it. ---- */
+#define NTC 4
+#define TCSIZE (36 * 512UL)
+struct tcent { u8 d, cyl, head, valid; u16 spt; u32 gen, use; u8 *data; };
+static struct tcent tc[NTC];
+static u8 *tcmem;
+static u32 tcuse;
+
+static struct tcent *tc_find(int d, int cyl, int head)
+{
+    int i;
+    for (i = 0; i < NTC; i++) {
+        struct tcent *e = &tc[i];
+        if (e->valid && e->d == d && e->cyl == cyl && e->head == head && e->gen == drv[d].gen && e->spt == drv[d].spt)
+            return e;
+    }
+    return 0;
+}
+
+static u8 xfer(int d, int op, int cyl, int head, int sec, int n, int eot, u8 *tbl);
+
+/* sectors sec..sec+cnt-1 of one track from the cache, reading the track when needed;
+   0: done, else not (the caller reads them itself) */
+static int tc_read(int d, int cyl, int head, int sec, int cnt, u8 *buf)
+{
+    struct drive *dv = &drv[d];
+    struct tcent *e;
+    int i, k;
+    u8 s = 0;
+    if (!tcmem || !dv->spt || dv->spt > 36 || sec + cnt - 1 > dv->spt) return -1;
+    if (!(e = tc_find(d, cyl, head))) {
+        for (k = 0; k < 3; k++) {
+            s = xfer(d, 0, cyl, head, 1, dv->spt, dv->spt, 0);
+            if (!s) break;
+            if (k == 1) recal(d);
+        }
+        if (s) return -1;                       /* a bad sector somewhere: sector by sector */
+        for (e = &tc[0], i = 1; i < NTC; i++) if (!tc[i].valid || tc[i].use < e->use) e = &tc[i];
+        mcpy(e->data, dmabuf, (u32)dv->spt * 512);
+        e->d = (u8)d; e->cyl = (u8)cyl; e->head = (u8)head; e->spt = dv->spt; e->gen = dv->gen; e->valid = 1;
+        st.sectors += dv->spt;
+    } else st.cachehits += cnt;
+    e->use = ++tcuse;
+    mcpy(buf, e->data + (u32)(sec - 1) * 512, (u32)cnt * 512);
+    return 0;
+}
+
+static void tc_write(int d, int cyl, int head, int sec, int cnt, const u8 *buf)
+{
+    struct tcent *e = tc_find(d, cyl, head);
+    if (e && sec + cnt - 1 <= e->spt) mcpy(e->data + (u32)(sec - 1) * 512, buf, (u32)cnt * 512);
 }
 
 /* sectors from CHS through the DMA buffer, track by track, with retries.
@@ -430,6 +529,7 @@ static u8 rw(int d, int op, int cyl, int head, int sec, int n, u8 *buf, int *don
         if (dv->spt && sec <= dv->spt && cnt > dv->spt - sec + 1) cnt = dv->spt - sec + 1;
         if (cnt > (int)(DMABUF / 512)) cnt = DMABUF / 512;
         eot = dv->spt > sec + cnt - 1 ? dv->spt : sec + cnt - 1;
+        if (op == 0 && !tc_read(d, cyl, head, sec, cnt, buf)) { s = 0; goto next; }
         if (op == 1) mcpy(dmabuf, buf, (u32)cnt * 512);
         for (k = 0; k < 4; k++) {
             s = xfer(d, op, cyl, head, sec, cnt, eot, 0);
@@ -438,7 +538,9 @@ static u8 rw(int d, int op, int cyl, int head, int sec, int n, u8 *buf, int *don
         }
         if (s) { st.errors++; logf("floppy: drive %x: error %x at cylinder %x\r\n", d, s, cyl); break; }
         if (!op) mcpy(buf, dmabuf, (u32)cnt * 512);
+        if (op == 1) tc_write(d, cyl, head, sec, cnt, buf);
         st.sectors += cnt;
+    next:
         *done += cnt;
         buf += cnt * 512;
         n -= cnt;
@@ -495,7 +597,9 @@ u32 __cdecl fl_int13(u32 intno, u32 vm, u32 *client)
     u8 s = 0;
     if (ah == 0x00 && (intno == 0x40 || dl < 0x80)) {
         /* reset; a hard disk reset reaches the floppy BIOS through INT 40h */
+        if (canblock) vmm_sem_wait(lsem);
         busy = 1; bios_check(); fdc_reset(); busy = 0;
+        if (canblock) vmm_sem_signal(lsem);
         ret13(client, 0, 0, 0);
         return 0;
     }
@@ -650,7 +754,11 @@ void __cdecl fl_irq(u32 h)
 {
     irqf = 1;
     vpicd_eoi(h);
+    if (canblock) vmm_sched_event();
 }
+
+/* Init_Complete: from here on waits block */
+void __cdecl fl_init_complete(void) { canblock = 1; }
 
 /* ---- PM/V86 API: AX 0 version, 1 status to ES:DI (CX bytes) ---- */
 void __cdecl fl_api(u32 *client, u32 lin)
@@ -688,6 +796,9 @@ u32 __cdecl fl_device_init(u32 vm, u32 *client)
     /* static data set here: the Windows 3.1 loader does not zero what is not in the file */
     mset(drv, 0, sizeof(drv)); mset(fb, 0, sizeof(fb)); mset(&st, 0, sizeof(st)); mset(res, 0, sizeof(res));
     ndrv = 0; dor = 0x0C; motor_t[0] = motor_t[1] = 0; tmo = 0; irqf = 0; irqh = 0; busy = 0; laststat = 0; nres = 0;
+    canblock = 0; wtmo = 0; mset(tc, 0, sizeof(tc)); tcuse = 0; tcmem = 0;
+    wsem = vmm_sem_create(0);
+    lsem = vmm_sem_create(1);
     st.ver = 0x100; st.size = sizeof(st);
     s = vmm_profile_string("FLOPPY", "Debug");
     dbg = s && (*s == '1' || *s == 'y' || *s == 'Y' || *s == 'o' || *s == 'O');
@@ -716,6 +827,13 @@ u32 __cdecl fl_device_init(u32 vm, u32 *client)
         logf("floppy: no DMA buffer (%x at %x)\r\n", (u32)dmabuf, dmaphys, 0);
         return 1;
     }
+    /* the track cache: 4 tracks of up to 36 sectors, locked (any context may read it) */
+    {
+        u32 ph, i;
+        tcmem = (u8 *)vmm_page_alloc((NTC * TCSIZE + 4095) / 4096, 0, 0xFFFFF, 8, &ph);
+        if (tcmem) for (i = 0; i < NTC; i++) tc[i].data = tcmem + i * TCSIZE;
+    }
+    if (!wsem || !lsem) { logf("floppy: no semaphores\r\n", 0, 0, 0); return 1; }
     vid.irq = 6; vid.opt = 0; vid.hw = (u32)thk_irq; vid.virt = vid.eoi = vid.mask = vid.iret = 0; vid.ito = 500;
     irqh = vpicd_virtualize(&vid);
     if (!irqh) { logf("floppy: IRQ 6 is taken by another driver\r\n", 0, 0, 0); return 1; }

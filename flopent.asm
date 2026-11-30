@@ -12,6 +12,8 @@ segment _LDATA public class=CODE use32 align=16
 
 extern _fl_sys_crit_init
 extern _fl_device_init
+extern _fl_init_complete
+extern _fl_event
 extern _fl_system_exit
 extern _fl_int13
 extern _fl_irq
@@ -42,6 +44,8 @@ Control:
         jz .crit
         cmp eax, 1              ; Device_Init
         je .init
+        cmp eax, 2              ; Init_Complete
+        je .icomp
         cmp eax, 5              ; System_Exit
         je .exit
         clc
@@ -49,6 +53,12 @@ Control:
 .crit:  pushad
         cld
         call _fl_sys_crit_init
+        popad
+        clc
+        ret
+.icomp: pushad
+        cld
+        call _fl_init_complete
         popad
         clc
         ret
@@ -137,6 +147,72 @@ _thk_motor:
         cld
         call _fl_motor_off
         popad
+        ret
+
+; global event (scheduled from the IRQ and from time-outs): EBX = VM, EDX = reference
+global _thk_event
+_thk_event:
+        pushad
+        cld
+        call _fl_event
+        popad
+        ret
+
+; time-out callback of a wait: schedules the event (which signals the waiter)
+extern _fl_wake
+global _thk_wake
+_thk_wake:
+        pushad
+        cld
+        call _fl_wake
+        popad
+        ret
+
+; void vmm_sched_event(void): Schedule_Global_Event(thk_event) (callable at interrupt time)
+global _vmm_sched_event
+_vmm_sched_event:
+        push esi
+        push edx
+        mov esi, _thk_event
+        xor edx, edx
+        VxDCall 0001000Eh       ; Schedule_Global_Event
+        pop edx
+        pop esi
+        ret
+
+; u32 vmm_timeout_wake(u32 ms): global time-out calling thk_wake, 0 = none
+global _vmm_timeout_wake
+_vmm_timeout_wake:
+        push esi
+        mov eax, [esp+8]
+        xor edx, edx
+        mov esi, _thk_wake
+        VxDCall 0001003Ch       ; Set_Global_Time_Out
+        mov eax, esi
+        pop esi
+        ret
+
+; u32 vmm_sem_create(u32 count)
+global _vmm_sem_create
+_vmm_sem_create:
+        mov ecx, [esp+4]
+        VxDCall 00010025h       ; Create_Semaphore
+        jnc .ok
+        xor eax, eax
+.ok:    ret
+
+; void vmm_sem_wait(u32 h): blocks the VM; its interrupts are still serviced
+global _vmm_sem_wait
+_vmm_sem_wait:
+        mov eax, [esp+4]
+        mov ecx, 1 | 4          ; Block_Svc_Ints | Block_Enable_Ints
+        VxDCall 00010027h       ; Wait_Semaphore
+        ret
+
+global _vmm_sem_signal
+_vmm_sem_signal:
+        mov eax, [esp+4]
+        VxDCall 00010028h       ; Signal_Semaphore
         ret
 
 ; u32 vmm_timeout(u32 ms): handle of a global time-out calling thk_motor, 0 = none

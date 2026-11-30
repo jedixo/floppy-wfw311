@@ -15,7 +15,20 @@ What it does
   stepping for 360K disks, 250), its geometry from the boot sector's BPB.
 - Disk changes: the change line is read before each operation. A change is counted
   (FAT32.386 reads the volume again) and reported once to MS-DOS as status 06h, as the
-  BIOS does; a seek then tells whether a disk is in at all.
+  BIOS does; a seek then tells whether a disk is in at all. An empty drive keeps its
+  line set: only a disk taken out or put in counts, not every look at it.
+- Waiting: once Windows runs (Init_Complete), the motor's spin-up, seeks, head settle
+  and transfers block the calling VM (Wait_Semaphore with Block_Svc_Ints: its
+  interrupts, the mouse and the keyboard, are still serviced, and other VMs run) instead
+  of spinning in ring 0. IRQ 6 and a time-out schedule a global event that wakes the
+  waiter. A lock keeps one operation at a time (MS-DOS windows, the file system).
+  During Device_Init the waits poll.
+- Track cache: a read fetches its whole track (one command) into one of 4 track
+  buffers, and later reads of that track come from memory, so the file system's
+  sector-by-sector FAT and directory reads do not wait a rotation each. Writes through
+  the driver update the cached copy; a disk change, a format and any write from MS-DOS
+  make the cache stale (they bump the change count it is tagged with). A track with a
+  bad sector is read sector by sector, as before.
 - Motors go off two seconds after the last operation (a VMM time-out).
 - V86 INT 13h and INT 40h for drives 00h/01h are served here: 00h reset, 01h status,
   02h read, 03h write, 04h verify, 05h format track, 16h disk change, 17h/18h medium
@@ -41,8 +54,6 @@ SYSTEM.INI
            Debug=1      log to the debug port E9h (QEMU -debugcon)
 
 Limits (this version)
-- Waits (motor spin-up, seeks, transfers) are busy waits in ring 0, as the BIOS's
-  are: Windows does not run other VMs meanwhile.
 - One controller (3F0h), drives 0 and 1.
 - If IRQ 6 is already virtualized by another VxD, or no DMA buffer can be had, the
   driver does not load and the BIOS keeps the floppy drives.
@@ -59,6 +70,12 @@ Tested (QEMU 9, SeaBIOS, 1.44M drive, WfW 3.11 on MS-DOS 7.1, with FAT32.386):
   "Write protect error", the disk unchanged. FORMAT A: /F:720 /V:TEST720 on a blank
   disk in an MS-DOS window: formatted, serial number and label set, a file copied to
   it (2-sector clusters). Windows started twice in one MS-DOS session.
+- Two drives (A: and B:, both mounted through FAT32.386): DIR, COPY and FC on B:;
+  DISKCOPY A: B: under Windows: the two disks then differ only in the serial number
+  DISKCOPY gives the copy, and B: shows the new contents at once.
+- Windows started with no disk, and with an unformatted disk, in A:.
+- The same batch takes the same time with the blocking waits and the cache (QEMU has
+  no rotational delay, so the cache's gain shows on real drives).
 
 Build: build.sh (Open Watcom v2 in WATCOM_DIR, default C:\WATCOM; NASM 2.16 in NASM_DIR or on PATH) -> FLOPPY.386;
 fixle.py marks the LE file for the Windows 3.1 VMM loader.
